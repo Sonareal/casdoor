@@ -149,6 +149,7 @@ p, *, *, POST, /api/grant-consent, *, *
 p, *, *, POST, /api/revoke-consent, *, *
 p, *, *, GET, /api/get-custom-properties, *, *
 p, *, *, POST, /api/set-custom-properties, *, *
+p, *, *, GET, /api/is-session-duplicated, *, *
 `
 
 		sa := stringadapter.NewAdapter(ruleText)
