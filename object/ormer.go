@@ -435,6 +435,11 @@ func (a *Ormer) createTable() {
 		panic(err)
 	}
 
+	err = a.Engine.Sync2(new(ReferralRewardClaim))
+	if err != nil {
+		panic(err)
+	}
+
 	err = a.Engine.Sync2(new(Withdrawal))
 	if err != nil {
 		panic(err)

@@ -1,0 +1,18 @@
+--- /etc/nginx/conf.d/00-casdoor-surface.conf
++++ /etc/nginx/conf.d/00-casdoor-surface.conf
+@@ -30,11 +30,14 @@
+ # 2026-11-01: added upload-resource — the APP uses POST /api/upload-resource to
+ # change a user's avatar (it was being 403'd here, so avatar changes failed).
+ # casbin already allows it; the handler requires user+fullFilePath and writes
+ # only into the app's own Storage provider path.
++# 2027-01-01: added claim-referral-reward (v2.3) — idempotent referral Pro trial
++# and bonus-minutes claim triggered by signed-in invitees after signup/binding.
++# Auth-gated by RequireSignedInUser() + Casbin API policy + DB PK dedup ledger.
+ map $uri $cas_api_public {
+     default 0;
+ 
+-    ~^/api/(login|signup|logout|callback|get-account|userinfo|get-app-login|get-application|get-default-application|get-organization-applications|get-organizations|get-organization-names|get-captcha|get-captcha-status|verify-captcha|verify-code|send-verification-code|get-email-and-phone|set-password|login-by-onetap|get-custom-properties|set-custom-properties|get-users-by-custom-property|buy-product|notify-payment|get-product|get-products|get-order|get-orders|get-user-orders|get-payment|invoice-payment|place-order|cancel-order|pay-order|validate-coupon|redeem-gift-card|apply-withdrawal|track|delete-my-account|cancel-my-account-deletion|get-user-application|get-user|update-user|upload-resource|get-qrcode|unlink|device-auth|device-auth-complete|cancel-device-auth|faceid-signin-begin|check-user-password|get-saml-login|acs|get-invitation-info|get-webhook-event|webhook|health|is-session-duplicated)(/|$) 1;
++    ~^/api/(login|signup|logout|callback|get-account|userinfo|get-app-login|get-application|get-default-application|get-organization-applications|get-organizations|get-organization-names|get-captcha|get-captcha-status|verify-captcha|verify-code|send-verification-code|get-email-and-phone|set-password|login-by-onetap|get-custom-properties|set-custom-properties|get-users-by-custom-property|buy-product|notify-payment|get-product|get-products|get-order|get-orders|get-user-orders|get-payment|invoice-payment|place-order|cancel-order|pay-order|validate-coupon|redeem-gift-card|apply-withdrawal|claim-referral-reward|track|delete-my-account|cancel-my-account-deletion|get-user-application|get-user|update-user|upload-resource|get-qrcode|unlink|device-auth|device-auth-complete|cancel-device-auth|faceid-signin-begin|check-user-password|get-saml-login|acs|get-invitation-info|get-webhook-event|webhook|health|is-session-duplicated)(/|$) 1;
+ 
+     ~^/api/get-my-[a-z-]+(/|$) 1;
+     ~^/api/login/oauth/ 1;

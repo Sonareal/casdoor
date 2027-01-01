@@ -215,13 +215,78 @@ func (c *ApiController) GetReferralPolicy() {
 		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
 	}
+	ok, isMaskEnabled := c.IsMaskedEnabled()
+	if !ok {
+		return
+	}
 	owner := c.Ctx.Input.Query("owner")
 	policy, err := object.GetReferralPolicy(owner)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
+	if isMaskEnabled {
+		policy = object.GetMaskedReferralPolicy(policy)
+	}
 	c.ResponseOk(policy)
+}
+
+// ClaimReferralReward
+// @Title ClaimReferralReward
+// @Tag Referral API
+// @Description idempotently claim Pro trial and/or bonus minutes referral reward for the signed-in invitee
+// @Success 200 {object} controllers.Response The Response object
+// @router /claim-referral-reward [post]
+func (c *ApiController) ClaimReferralReward() {
+	user, ok := c.RequireSignedInUser()
+	if !ok {
+		return
+	}
+
+	req, err := parseClaimReferralRewardRequest(c.Ctx.Input.RequestBody)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	res, err := object.ClaimReferralReward(user, req, c.GetAcceptLanguage())
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	c.ResponseOk(res)
+}
+
+func parseClaimReferralRewardRequest(body []byte) (*object.ClaimReferralRewardRequest, error) {
+	req := &object.ClaimReferralRewardRequest{}
+	if len(body) == 0 {
+		return req, nil
+	}
+	var payload struct {
+		InvitationCode    string `json:"invitationCode"`
+		InvitationCodeSnk string `json:"invitation_code"`
+		InviterOwnerKey   string `json:"inviterOwnerKey"`
+		InviterOwnerSnk   string `json:"inviter_owner_key"`
+		InviteeOwnerKey   string `json:"inviteeOwnerKey"`
+		InviteeOwnerSnk   string `json:"invitee_owner_key"`
+		ProductCode       string `json:"productCode"`
+		ProductCodeSnk    string `json:"product_code"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	req.InvitationCode = firstNonEmpty(payload.InvitationCode, payload.InvitationCodeSnk)
+	req.InviterOwnerKey = firstNonEmpty(payload.InviterOwnerKey, payload.InviterOwnerSnk)
+	req.InviteeOwnerKey = firstNonEmpty(payload.InviteeOwnerKey, payload.InviteeOwnerSnk)
+	req.ProductCode = firstNonEmpty(payload.ProductCode, payload.ProductCodeSnk)
+	return req, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // UpdateReferralPolicy

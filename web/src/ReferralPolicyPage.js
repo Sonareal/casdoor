@@ -243,6 +243,60 @@ class ReferralPolicyPage extends React.Component {
             </Col>
           </Row>
           <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Reward mode")} :</Col>
+            <Col span={20}>
+              <Select style={{width: "260px"}} value={policy.rewardMode || "cash_commission"} onChange={(value) => this.updateField("rewardMode", value)}
+                options={[
+                  {value: "cash_commission", label: i18next.t("referral:cash_commission")},
+                  {value: "pro_trial_and_minutes", label: i18next.t("referral:pro_trial_and_minutes")},
+                  {value: "both", label: i18next.t("referral:both")},
+                ]}
+              />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Trial plan")} :</Col>
+            <Col span={20}>
+              <Input style={{width: "300px"}} placeholder={i18next.t("referral:Optional Plan name (auto-detects Pro plan if empty)")} value={policy.trialPlan || ""} onChange={(e) => this.updateField("trialPlan", e.target.value)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Inviter trial days")} :</Col>
+            <Col span={20}>
+              <InputNumber min={0} max={3650} value={policy.inviterTrialDays || 0} onChange={(value) => this.updateField("inviterTrialDays", value || 0)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Invitee trial days")} :</Col>
+            <Col span={20}>
+              <InputNumber min={0} max={3650} value={policy.inviteeTrialDays || 0} onChange={(value) => this.updateField("inviteeTrialDays", value || 0)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Inviter bonus minutes")} :</Col>
+            <Col span={20}>
+              <InputNumber min={0} max={1000000} value={policy.inviterBonusMinutes || 0} onChange={(value) => this.updateField("inviterBonusMinutes", value || 0)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Invitee bonus minutes")} :</Col>
+            <Col span={20}>
+              <InputNumber min={0} max={1000000} value={policy.inviteeBonusMinutes || 0} onChange={(value) => this.updateField("inviteeBonusMinutes", value || 0)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Console grant webhook URL")} :</Col>
+            <Col span={20}>
+              <Input style={{width: "520px"}} placeholder="https://app.elejoai.cn/api/v1/internal/referral/grant-minutes" value={policy.consoleGrantWebhookUrl || ""} onChange={(e) => this.updateField("consoleGrantWebhookUrl", e.target.value)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
+            <Col style={{marginTop: "5px"}} span={4}>{i18next.t("referral:Console grant secret")} :</Col>
+            <Col span={20}>
+              <Input.Password style={{width: "360px"}} value={policy.consoleGrantSecret || ""} onChange={(e) => this.updateField("consoleGrantSecret", e.target.value)} />
+            </Col>
+          </Row>
+          <Row style={{marginTop: "20px"}}>
             <Col span={24}>{this.renderTiers()}</Col>
           </Row>
           <Row style={{marginTop: "20px"}}>

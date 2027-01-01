@@ -1077,6 +1077,7 @@ func (c *ApiController) Login() {
 							c.ResponseError(err.Error())
 							return
 						}
+						object.TriggerSignupReferralReward(user, application.Name, c.GetAcceptLanguage())
 					}
 				}
 

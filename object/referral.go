@@ -170,7 +170,7 @@ func ResolveCommissionRate(referrer *User) (float64, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	if !policy.Enabled {
+	if !policy.CashCommissionEnabled() {
 		return 0, "disabled", nil
 	}
 

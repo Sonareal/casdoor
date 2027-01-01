@@ -93,6 +93,7 @@ p, *, *, GET, /api/get-my-referral-code, *, *
 p, *, *, GET, /api/get-my-referral-stats, *, *
 p, *, *, GET, /api/get-my-invitees, *, *
 p, *, *, GET, /api/get-my-commissions, *, *
+p, *, *, POST, /api/claim-referral-reward, *, *
 p, *, *, POST, /api/apply-withdrawal, *, *
 p, *, *, GET, /api/get-my-withdrawals, *, *
 p, *, *, POST, /api/redeem-gift-card, *, *

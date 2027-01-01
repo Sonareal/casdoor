@@ -119,6 +119,7 @@ func InitAPI() {
 	web.Router("/api/get-my-referral-stats", &controllers.ApiController{}, "GET:GetMyReferralStats")
 	web.Router("/api/get-my-invitees", &controllers.ApiController{}, "GET:GetMyInvitees")
 	web.Router("/api/get-my-commissions", &controllers.ApiController{}, "GET:GetMyCommissions")
+	web.Router("/api/claim-referral-reward", &controllers.ApiController{}, "POST:ClaimReferralReward")
 	web.Router("/api/get-referral-policy", &controllers.ApiController{}, "GET:GetReferralPolicy")
 	web.Router("/api/update-referral-policy", &controllers.ApiController{}, "POST:UpdateReferralPolicy")
 	web.Router("/api/get-referral-rate", &controllers.ApiController{}, "GET:GetReferralRate")
