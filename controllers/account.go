@@ -323,7 +323,7 @@ func (c *ApiController) Signup() {
 			c.ResponseError(err.Error())
 			return
 		}
-		object.TriggerSignupReferralReward(user, application.Name, c.GetAcceptLanguage())
+		object.TriggerSignupReferralRewardAsync(user, application.Name, c.GetAcceptLanguage())
 	}
 
 	if user.Type == "normal-user" {

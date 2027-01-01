@@ -28,32 +28,32 @@ func TestParseClaimReferralRewardRequest(t *testing.T) {
 		t.Fatalf("expected zero struct for empty body, got %+v", req)
 	}
 
-	// camelCase body
+	// camelCase body (inviterOwnerKey in untrusted body is ignored)
 	camel, err := parseClaimReferralRewardRequest([]byte(`{
 		"invitationCode": "ABCD1234",
-		"inviterOwnerKey": "u:inviter1",
+		"inviterOwnerKey": "u:spoofed_inviter",
 		"inviteeOwnerKey": "u:invitee1",
 		"productCode": "obtune_ai"
 	}`))
 	if err != nil {
 		t.Fatalf("camelCase parse failed: %v", err)
 	}
-	if camel.InvitationCode != "ABCD1234" || camel.InviterOwnerKey != "u:inviter1" ||
+	if camel.InvitationCode != "ABCD1234" ||
 		camel.InviteeOwnerKey != "u:invitee1" || camel.ProductCode != "obtune_ai" {
 		t.Fatalf("unexpected camelCase result: %+v", camel)
 	}
 
-	// snake_case body (from feiyu-service / mobile clients)
+	// snake_case body (from feiyu-service / mobile clients; inviter_owner_key ignored)
 	snake, err := parseClaimReferralRewardRequest([]byte(`{
 		"invitation_code": "WXYZ9876",
-		"inviter_owner_key": "lic:100",
+		"inviter_owner_key": "lic:spoofed_inviter",
 		"invitee_owner_key": "lic:200",
 		"product_code": "bean_ai"
 	}`))
 	if err != nil {
 		t.Fatalf("snake_case parse failed: %v", err)
 	}
-	if snake.InvitationCode != "WXYZ9876" || snake.InviterOwnerKey != "lic:100" ||
+	if snake.InvitationCode != "WXYZ9876" ||
 		snake.InviteeOwnerKey != "lic:200" || snake.ProductCode != "bean_ai" {
 		t.Fatalf("unexpected snake_case result: %+v", snake)
 	}

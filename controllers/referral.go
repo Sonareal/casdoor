@@ -262,11 +262,11 @@ func parseClaimReferralRewardRequest(body []byte) (*object.ClaimReferralRewardRe
 	if len(body) == 0 {
 		return req, nil
 	}
+	// Note: inviterOwnerKey is intentionally NOT accepted from untrusted client payloads;
+	// it is always resolved strictly server-side from inviter properties / persisted claim state.
 	var payload struct {
 		InvitationCode    string `json:"invitationCode"`
 		InvitationCodeSnk string `json:"invitation_code"`
-		InviterOwnerKey   string `json:"inviterOwnerKey"`
-		InviterOwnerSnk   string `json:"inviter_owner_key"`
 		InviteeOwnerKey   string `json:"inviteeOwnerKey"`
 		InviteeOwnerSnk   string `json:"invitee_owner_key"`
 		ProductCode       string `json:"productCode"`
@@ -276,7 +276,6 @@ func parseClaimReferralRewardRequest(body []byte) (*object.ClaimReferralRewardRe
 		return nil, err
 	}
 	req.InvitationCode = firstNonEmpty(payload.InvitationCode, payload.InvitationCodeSnk)
-	req.InviterOwnerKey = firstNonEmpty(payload.InviterOwnerKey, payload.InviterOwnerSnk)
 	req.InviteeOwnerKey = firstNonEmpty(payload.InviteeOwnerKey, payload.InviteeOwnerSnk)
 	req.ProductCode = firstNonEmpty(payload.ProductCode, payload.ProductCodeSnk)
 	return req, nil

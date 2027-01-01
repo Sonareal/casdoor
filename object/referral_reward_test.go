@@ -618,3 +618,284 @@ func TestClaimReferralReward_LateInvitationCodeBinding(t *testing.T) {
 		t.Fatalf("charlie missing Pro role after late-bound claim")
 	}
 }
+
+func TestClaimReferralReward_OwnerKeySpoofingGuards(t *testing.T) {
+	initIsolatedSQLiteForReferralTests(t)
+	org := "org-spoof"
+	inviter, invitee, inv, _, _ := seedOrgWithProPlanAndUsers(t, org)
+
+	var seenPayloads []ConsoleGrantMinutesPayload
+	var mu sync.Mutex
+	var failFirst atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p ConsoleGrantMinutesPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		seenPayloads = append(seenPayloads, p)
+		mu.Unlock()
+		if failFirst.Swap(false) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":200,"data":{"grants":[{"role":"inviter","idempotent":false},{"role":"invitee","idempotent":false}]}}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("referralWebhookAllowedHosts", "127.0.0.1")
+	prevClient := referralWebhookHTTPClientOverride
+	referralWebhookHTTPClientOverride = srv.Client()
+	t.Cleanup(func() { referralWebhookHTTPClientOverride = prevClient })
+
+	if _, err := UpdateReferralPolicy(org, &ReferralPolicy{
+		Enabled:                true,
+		RewardMode:             ReferralRewardModeProTrialAndMinutes,
+		InviterTrialDays:       7,
+		InviteeTrialDays:       7,
+		InviterBonusMinutes:    60,
+		InviteeBonusMinutes:    60,
+		ConsoleGrantWebhookUrl: srv.URL + "/api/v1/internal/referral/grant-minutes",
+		ConsoleGrantSecret:     "sec-spoof",
+	}, "en"); err != nil {
+		t.Fatalf("update policy: %v", err)
+	}
+
+	// 1) Malformed caller-supplied inviteeOwnerKey MUST be rejected
+	for _, badKey := range []string{"org-spoof/bob", "bad key", "u:bad/slash", "lic:", "x:12345"} {
+		if _, err := ClaimReferralReward(invitee, &ClaimReferralRewardRequest{InviteeOwnerKey: badKey}, "en"); err == nil {
+			t.Fatalf("expected invalid format rejection for inviteeOwnerKey=%q", badKey)
+		}
+	}
+
+	// 2) Same owner_key as inviter MUST be rejected (prevents self-funneling/stealing inviter slot)
+	if _, err := ClaimReferralReward(invitee, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:alice_uid"}, "en"); err == nil {
+		t.Fatalf("expected rejection when inviteeOwnerKey equals inviterOwnerKey")
+	}
+
+	// 3) Persist inviteeOwnerKey on partial failure; retry with different caller key MUST NOT overwrite persisted key
+	failFirst.Store(true)
+	r1, err := ClaimReferralReward(invitee, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:bob_legit"}, "en")
+	if err != nil {
+		t.Fatalf("initial partial claim: %v", err)
+	}
+	if r1.State != ReferralClaimStatePartial || r1.MinutesStatus != ReferralMinutesStateFailed {
+		t.Fatalf("expected Partial/failed, got %s/%s", r1.State, r1.MinutesStatus)
+	}
+
+	r2, err := ClaimReferralReward(invitee, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:attacker_overwrite"}, "en")
+	if err != nil {
+		t.Fatalf("retry claim: %v", err)
+	}
+	if r2.State != ReferralClaimStateCompleted || r2.Claim.InviteeOwnerKey != "u:bob_legit" {
+		t.Fatalf("persisted inviteeOwnerKey must not be overwritten on retry: got %+v", r2.Claim)
+	}
+
+	// 4) Second throwaway invitee trying to funnel minutes into already-claimed u:bob_legit MUST be rejected
+	throwaway := &User{
+		Owner:             org,
+		Name:              "throwaway2",
+		Id:                util.GenerateId(),
+		CreatedTime:       util.GetCurrentTime(),
+		SignupApplication: "app-obtune",
+		Invitation:        inv.Name,
+		InvitationCode:    inv.Code,
+	}
+	if _, err := ormer.Engine.Insert(throwaway); err != nil {
+		t.Fatalf("insert throwaway: %v", err)
+	}
+	if _, err := ClaimReferralReward(throwaway, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:bob_legit"}, "en"); err == nil {
+		t.Fatalf("expected rejection when second throwaway account reuses claimed inviteeOwnerKey")
+	}
+
+	// 5) Server-side invitee.Properties["owner_key"] ALWAYS wins over caller-supplied req.InviteeOwnerKey
+	boundInvitee := &User{
+		Owner:             org,
+		Name:              "dave",
+		Id:                util.GenerateId(),
+		CreatedTime:       util.GetCurrentTime(),
+		SignupApplication: "app-obtune",
+		Invitation:        inv.Name,
+		InvitationCode:    inv.Code,
+		Properties:        map[string]string{"owner_key": "lic:998877"},
+	}
+	if _, err := ormer.Engine.Insert(boundInvitee); err != nil {
+		t.Fatalf("insert dave: %v", err)
+	}
+	rDave, err := ClaimReferralReward(boundInvitee, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:spoofed_by_client"}, "en")
+	if err != nil {
+		t.Fatalf("dave claim: %v", err)
+	}
+	if rDave.Claim.InviteeOwnerKey != "lic:998877" || rDave.Claim.InviterOwnerKey != "u:alice_uid" {
+		t.Fatalf("server-side properties must override caller input: got inviter=%q invitee=%q", rDave.Claim.InviterOwnerKey, rDave.Claim.InviteeOwnerKey)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range seenPayloads {
+		if p.InviterOwnerKey != "u:alice_uid" {
+			t.Fatalf("inviterOwnerKey was spoofed or altered: %+v", p)
+		}
+		if p.InviteeOwnerKey == "u:attacker_overwrite" || p.InviteeOwnerKey == "u:spoofed_by_client" {
+			t.Fatalf("spoofed inviteeOwnerKey leaked to webhook: %+v", p)
+		}
+	}
+	_ = inviter
+}
+
+func TestClaimReferralReward_SignupDefersMinutesAndHandlesSkippedGrants(t *testing.T) {
+	initIsolatedSQLiteForReferralTests(t)
+	org := "org-signup-defer"
+	inviter, invitee, _, role, _ := seedOrgWithProPlanAndUsers(t, org)
+
+	var webhookCalls atomic.Int32
+	var seenEventIDs []string
+	var mu sync.Mutex
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := webhookCalls.Add(1)
+		var p ConsoleGrantMinutesPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		seenEventIDs = append(seenEventIDs, p.ReferralEventId)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if n == 1 {
+			// Simulate feiyu-console HTTP 200 where invitee license isn't bound/replicated yet
+			_, _ = w.Write([]byte(`{"code":200,"msg":"OK","data":{"referral_event_id":"` + p.ReferralEventId + `","grants":[{"role":"inviter","idempotent":false,"credited_minutes":60},{"role":"invitee","skipped":true,"reason":"license_not_found"}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":200,"msg":"OK","data":{"referral_event_id":"` + p.ReferralEventId + `","grants":[{"role":"inviter","idempotent":true,"credited_minutes":60},{"role":"invitee","idempotent":false,"credited_minutes":60}]}}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("referralWebhookAllowedHosts", "127.0.0.1")
+	prevClient := referralWebhookHTTPClientOverride
+	referralWebhookHTTPClientOverride = srv.Client()
+	t.Cleanup(func() { referralWebhookHTTPClientOverride = prevClient })
+
+	if _, err := UpdateReferralPolicy(org, &ReferralPolicy{
+		Enabled:                true,
+		RewardMode:             ReferralRewardModeProTrialAndMinutes,
+		InviterTrialDays:       7,
+		InviteeTrialDays:       7,
+		InviterBonusMinutes:    60,
+		InviteeBonusMinutes:    60,
+		ConsoleGrantWebhookUrl: srv.URL + "/api/v1/internal/referral/grant-minutes",
+		ConsoleGrantSecret:     "sec-defer",
+	}, "en"); err != nil {
+		t.Fatalf("update policy: %v", err)
+	}
+
+	// Step 1: Signup hook runs while invitee has NO license owner_key yet.
+	// Pro trials MUST be granted immediately, and webhook MUST NOT be called (minutes stay pending, never burned!).
+	TriggerSignupReferralReward(invitee, "obtune_ai", "en")
+
+	if !roleHasUser(t, org, role.Name, inviter.GetId()) || !roleHasUser(t, org, role.Name, invitee.GetId()) {
+		t.Fatalf("signup hook must still grant Pro trials/roles immediately")
+	}
+	if webhookCalls.Load() != 0 {
+		t.Fatalf("signup hook must NOT call webhook when invitee owner_key is unset; got %d calls", webhookCalls.Load())
+	}
+	claimAfterSignup, err := GetReferralRewardClaim(org, invitee.Name)
+	if err != nil || claimAfterSignup == nil {
+		t.Fatalf("expected claim ledger after signup: err=%v", err)
+	}
+	if claimAfterSignup.MinutesStatus != ReferralMinutesStatePending || claimAfterSignup.State != ReferralClaimStatePartial || !claimAfterSignup.TrialGranted {
+		t.Fatalf("expected TrialGranted=true, MinutesStatus=pending, State=Partial; got %+v", claimAfterSignup)
+	}
+
+	// Step 2: App calls ClaimReferralReward after binding license, but console responds HTTP 200 with invitee skipped=true.
+	// Casdoor MUST NOT mark granted/Completed (must keep retryable!).
+	rSkipped, err := ClaimReferralReward(invitee, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:bob_bound", ProductCode: "obtune_ai"}, "en")
+	if err != nil {
+		t.Fatalf("claim with skipped grant response: %v", err)
+	}
+	if rSkipped.MinutesStatus != ReferralMinutesStateFailed || rSkipped.State != ReferralClaimStatePartial {
+		t.Fatalf("HTTP 200 with skipped grant must stay failed/Partial, got %s/%s", rSkipped.MinutesStatus, rSkipped.State)
+	}
+
+	// Step 3: Retry succeeds once license exists -> Completed, same eventId, zero duplicate trial subscriptions!
+	rDone, err := ClaimReferralReward(invitee, &ClaimReferralRewardRequest{InviteeOwnerKey: "u:bob_bound", ProductCode: "obtune_ai"}, "en")
+	if err != nil {
+		t.Fatalf("claim retry after license ready: %v", err)
+	}
+	if rDone.MinutesStatus != ReferralMinutesStateGranted || rDone.State != ReferralClaimStateCompleted {
+		t.Fatalf("expected granted/Completed on retry, got %s/%s", rDone.MinutesStatus, rDone.State)
+	}
+	if webhookCalls.Load() != 2 {
+		t.Fatalf("expected 2 webhook calls (1 skipped + 1 succeeded), got %d", webhookCalls.Load())
+	}
+	if len(seenEventIDs) != 2 || seenEventIDs[0] != seenEventIDs[1] {
+		t.Fatalf("expected identical referral_event_id across retries: %+v", seenEventIDs)
+	}
+	if subs, _ := GetSubscriptionsByUser(org, inviter.Name); len(subs) != 1 {
+		t.Fatalf("inviter subscription duplicated: %d", len(subs))
+	}
+	if subs, _ := GetSubscriptionsByUser(org, invitee.Name); len(subs) != 1 {
+		t.Fatalf("invitee subscription duplicated: %d", len(subs))
+	}
+}
+
+func TestTriggerSignupReferralRewardAsync_DoesNotBlockCaller(t *testing.T) {
+	initIsolatedSQLiteForReferralTests(t)
+	org := "org-async"
+	_, invitee, _, role, _ := seedOrgWithProPlanAndUsers(t, org)
+	invitee.Properties = map[string]string{"owner_key": "u:bob_async"}
+	_, _ = ormer.Engine.ID([]interface{}{invitee.Owner, invitee.Name}).Cols("properties").Update(invitee)
+
+	gate := make(chan struct{})
+	done := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-gate
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":200,"data":{"grants":[{"role":"inviter","idempotent":false},{"role":"invitee","idempotent":false}]}}`))
+		close(done)
+	}))
+	defer srv.Close()
+
+	t.Setenv("referralWebhookAllowedHosts", "127.0.0.1")
+	prevClient := referralWebhookHTTPClientOverride
+	referralWebhookHTTPClientOverride = srv.Client()
+	t.Cleanup(func() { referralWebhookHTTPClientOverride = prevClient })
+
+	if _, err := UpdateReferralPolicy(org, &ReferralPolicy{
+		Enabled:                true,
+		RewardMode:             ReferralRewardModeProTrialAndMinutes,
+		InviterTrialDays:       7,
+		InviteeTrialDays:       7,
+		InviterBonusMinutes:    30,
+		InviteeBonusMinutes:    30,
+		ConsoleGrantWebhookUrl: srv.URL + "/grant",
+		ConsoleGrantSecret:     "sec",
+	}, "en"); err != nil {
+		t.Fatalf("update policy: %v", err)
+	}
+
+	start := time.Now()
+	TriggerSignupReferralRewardAsync(invitee, "obtune_ai", "en")
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("TriggerSignupReferralRewardAsync blocked caller for %v", elapsed)
+	}
+
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("async signup referral webhook did not complete in time")
+	}
+
+	// Wait briefly for DB update after webhook returns
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, _ := GetReferralRewardClaim(org, invitee.Name); c != nil && c.State == ReferralClaimStateCompleted {
+			if !roleHasUser(t, org, role.Name, invitee.GetId()) {
+				t.Fatalf("async signup did not grant Pro role")
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("async signup claim did not reach Completed state")
+}

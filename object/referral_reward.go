@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -49,6 +50,13 @@ const (
 	referralWebhookTimeout = 10 * time.Second
 )
 
+var validLicenseOwnerKeyRe = regexp.MustCompile(`^(u:|lic:)[A-Za-z0-9_.:-]{1,120}$`)
+
+// IsValidLicenseOwnerKey reports whether s is a canonical license owner key (`u:<uid>` or `lic:<license_id>`).
+func IsValidLicenseOwnerKey(s string) bool {
+	return validLicenseOwnerKeyRe.MatchString(strings.TrimSpace(s))
+}
+
 // ReferralRewardClaim is the per-invitee deduplication ledger for Pro trial and bonus minutes rewards.
 // Composite PK (Owner, Name) with Name = "claim_" + InviteeUser atomically prevents double-claims.
 type ReferralRewardClaim struct {
@@ -65,7 +73,7 @@ type ReferralRewardClaim struct {
 	RewardMode  string `xorm:"varchar(50)" json:"rewardMode"`
 
 	InviterOwnerKey string `xorm:"varchar(160)" json:"inviterOwnerKey"`
-	InviteeOwnerKey string `xorm:"varchar(160)" json:"inviteeOwnerKey"`
+	InviteeOwnerKey string `xorm:"varchar(160) index" json:"inviteeOwnerKey"`
 
 	InviterTrialDays        int    `json:"inviterTrialDays"`
 	InviteeTrialDays        int    `json:"inviteeTrialDays"`
@@ -82,9 +90,9 @@ type ReferralRewardClaim struct {
 }
 
 // ClaimReferralRewardRequest contains optional context sent when claiming referral rewards.
+// Note: inviter owner_key is NEVER accepted from client input; it is always resolved server-side.
 type ClaimReferralRewardRequest struct {
 	InvitationCode  string `json:"invitationCode"`
-	InviterOwnerKey string `json:"inviterOwnerKey"`
 	InviteeOwnerKey string `json:"inviteeOwnerKey"`
 	ProductCode     string `json:"productCode"`
 }
@@ -115,6 +123,21 @@ type ConsoleGrantMinutesPayload struct {
 	InviterMinutes  int    `json:"inviter_minutes"`
 	InviteeMinutes  int    `json:"invitee_minutes"`
 	ProductCode     string `json:"product_code"`
+}
+
+type consoleGrantItem struct {
+	Role    string `json:"role"`
+	Skipped bool   `json:"skipped"`
+	Reason  string `json:"reason"`
+}
+
+type consoleGrantResponse struct {
+	Code   int                `json:"code"`
+	Msg    string             `json:"msg"`
+	Grants []consoleGrantItem `json:"grants"`
+	Data   *struct {
+		Grants []consoleGrantItem `json:"grants"`
+	} `json:"data"`
 }
 
 // referralWebhookHTTPClientOverride allows unit tests to supply a TLS-capable http.Client
@@ -307,9 +330,40 @@ func postConsoleGrantMinutes(webhookURL, secret string, payload *ConsoleGrantMin
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("console grant webhook returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	// Inspect JSON envelope if present: reject non-200 business codes and skipped grants
+	// so uncredited rewards stay retryable rather than being permanently burned.
+	trimmed := bytes.TrimSpace(respBody)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var parsed consoleGrantResponse
+		if json.Unmarshal(trimmed, &parsed) == nil {
+			if parsed.Code != 0 && parsed.Code != 200 {
+				return fmt.Errorf("console grant webhook returned code=%d msg=%s", parsed.Code, parsed.Msg)
+			}
+			grants := parsed.Grants
+			if parsed.Data != nil && len(parsed.Data.Grants) > 0 {
+				grants = parsed.Data.Grants
+			}
+			if len(grants) > 0 {
+				var skippedReasons []string
+				for _, g := range grants {
+					if g.Skipped {
+						reason := g.Reason
+						if reason == "" {
+							reason = "skipped"
+						}
+						skippedReasons = append(skippedReasons, fmt.Sprintf("%s:%s", g.Role, reason))
+					}
+				}
+				if len(skippedReasons) > 0 {
+					return fmt.Errorf("console grant webhook skipped grants (%s)", strings.Join(skippedReasons, ","))
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -342,25 +396,56 @@ func GetReferralRewardClaim(owner, inviteeName string) (*ReferralRewardClaim, er
 	return nil, nil
 }
 
-func resolveOwnerKeyForUser(user *User, requested string, persisted string) string {
-	if s := strings.TrimSpace(requested); s != "" {
-		return s
+func userPropertyOwnerKey(user *User) string {
+	if user == nil || user.Properties == nil {
+		return ""
 	}
-	if user != nil && user.Properties != nil {
-		if s := strings.TrimSpace(user.Properties["owner_key"]); s != "" {
+	for _, k := range []string{"owner_key", "ownerKey"} {
+		if s := strings.TrimSpace(user.Properties[k]); IsValidLicenseOwnerKey(s) {
 			return s
 		}
-		if s := strings.TrimSpace(user.Properties["ownerKey"]); s != "" {
-			return s
-		}
-	}
-	if s := strings.TrimSpace(persisted); s != "" {
-		return s
-	}
-	if user != nil {
-		return user.GetId()
 	}
 	return ""
+}
+
+// resolveInviterOwnerKey strictly resolves the inviter's owner_key from persisted claim state
+// or server-side inviter user properties — NEVER from untrusted caller request input.
+func resolveInviterOwnerKey(inviter *User, persisted string) string {
+	if s := strings.TrimSpace(persisted); IsValidLicenseOwnerKey(s) {
+		return s
+	}
+	return userPropertyOwnerKey(inviter)
+}
+
+// resolveInviteeOwnerKey prefers persisted claim state and server-side invitee properties first.
+// Only accepts caller-supplied requested key when neither is set yet, and enforces canonical `u:`/`lic:` syntax.
+func resolveInviteeOwnerKey(invitee *User, persisted string, requested string) (string, error) {
+	if s := strings.TrimSpace(persisted); IsValidLicenseOwnerKey(s) {
+		return s, nil
+	}
+	if s := userPropertyOwnerKey(invitee); s != "" {
+		return s, nil
+	}
+	reqTrimmed := strings.TrimSpace(requested)
+	if reqTrimmed == "" {
+		return "", nil
+	}
+	if !IsValidLicenseOwnerKey(reqTrimmed) {
+		return "", errors.New("invalid inviteeOwnerKey format: must match ^(u:|lic:)[A-Za-z0-9_.:-]{1,120}$")
+	}
+	return reqTrimmed, nil
+}
+
+func hasAnotherClaimWithInviteeOwnerKey(owner, inviteeOwnerKey, currentClaimName string) (bool, error) {
+	if owner == "" || inviteeOwnerKey == "" {
+		return false, nil
+	}
+	cnt, err := ormer.Engine.Where("owner = ? AND invitee_owner_key = ? AND name <> ?", owner, inviteeOwnerKey, currentClaimName).
+		Count(&ReferralRewardClaim{})
+	if err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
 }
 
 func resolveTrialPlanName(owner string, policy *ReferralPolicy) string {
@@ -593,6 +678,7 @@ func ClaimReferralReward(invitee *User, req *ClaimReferralRewardRequest, lang st
 	}
 
 	now := util.GetCurrentTime()
+	claimName := referralClaimName(invitee.Name)
 	eventId := referralEventId(invitee.Owner, inviter.Name, invitee.Name)
 	productCode := strings.TrimSpace(req.ProductCode)
 	if productCode == "" && existing != nil {
@@ -602,33 +688,56 @@ func ClaimReferralReward(invitee *User, req *ClaimReferralRewardRequest, lang st
 		productCode = invitee.SignupApplication
 	}
 
-	inviterOwnerKey := resolveOwnerKeyForUser(inviter, req.InviterOwnerKey, func() string {
-		if existing != nil {
-			return existing.InviterOwnerKey
+	persistedInviterKey := ""
+	persistedInviteeKey := ""
+	if existing != nil {
+		persistedInviterKey = existing.InviterOwnerKey
+		persistedInviteeKey = existing.InviteeOwnerKey
+	}
+
+	// Strictly resolve inviterOwnerKey server-side (never from caller input) and
+	// resolve inviteeOwnerKey preferring persisted/server-side properties over caller input.
+	inviterOwnerKey := resolveInviterOwnerKey(inviter, persistedInviterKey)
+	inviteeOwnerKey, err := resolveInviteeOwnerKey(invitee, persistedInviteeKey, req.InviteeOwnerKey)
+	if err != nil {
+		return nil, err
+	}
+	if inviterOwnerKey != "" && inviteeOwnerKey != "" && inviterOwnerKey == inviteeOwnerKey {
+		return nil, errors.New("inviter and invitee owner_key must be distinct")
+	}
+	if inviteeOwnerKey != "" && inviteeOwnerKey != persistedInviteeKey {
+		dup, derr := hasAnotherClaimWithInviteeOwnerKey(invitee.Owner, inviteeOwnerKey, claimName)
+		if derr != nil {
+			return nil, derr
 		}
-		return ""
-	}())
-	inviteeOwnerKey := resolveOwnerKeyForUser(invitee, req.InviteeOwnerKey, func() string {
-		if existing != nil {
-			return existing.InviteeOwnerKey
+		if dup {
+			return nil, errors.New("invitee owner_key has already claimed a referral reward")
 		}
-		return ""
-	}())
+	}
 
 	wantsMinutes := (policy.InviterBonusMinutes > 0 || policy.InviteeBonusMinutes > 0) &&
 		strings.TrimSpace(policy.ConsoleGrantWebhookUrl) != ""
+	hasRequiredOwnerKeys := (!wantsMinutes) ||
+		((policy.InviterBonusMinutes <= 0 || IsValidLicenseOwnerKey(inviterOwnerKey)) &&
+			(policy.InviteeBonusMinutes <= 0 || IsValidLicenseOwnerKey(inviteeOwnerKey)))
 
 	var claim *ReferralRewardClaim
 	insertedByMe := false
 
 	if existing == nil {
 		initMinutesStatus := ReferralMinutesStateSkipped
+		initMinutesError := ""
 		if wantsMinutes {
-			initMinutesStatus = ReferralMinutesStateSending
+			if hasRequiredOwnerKeys {
+				initMinutesStatus = ReferralMinutesStateSending
+			} else {
+				initMinutesStatus = ReferralMinutesStatePending
+				initMinutesError = "waiting for valid license owner_key"
+			}
 		}
 		candidate := &ReferralRewardClaim{
 			Owner:               invitee.Owner,
-			Name:                referralClaimName(invitee.Name),
+			Name:                claimName,
 			CreatedTime:         now,
 			UpdatedTime:         now,
 			EventId:             eventId,
@@ -645,6 +754,7 @@ func ClaimReferralReward(invitee *User, req *ClaimReferralRewardRequest, lang st
 			InviterBonusMinutes: policy.InviterBonusMinutes,
 			InviteeBonusMinutes: policy.InviteeBonusMinutes,
 			MinutesStatus:       initMinutesStatus,
+			MinutesError:        initMinutesError,
 			State:               ReferralClaimStatePending,
 		}
 		if _, insErr := ormer.Engine.Insert(candidate); insErr != nil {
@@ -670,6 +780,28 @@ func ClaimReferralReward(invitee *User, req *ClaimReferralRewardRequest, lang st
 		return buildClaimResult(claim, false, true, "already_claimed"), nil
 	}
 
+	// Recompute effective immutable owner keys against authoritative claim row (never overwrite non-empty persisted keys).
+	effectiveInviterKey := resolveInviterOwnerKey(inviter, claim.InviterOwnerKey)
+	effectiveInviteeKey, err := resolveInviteeOwnerKey(invitee, claim.InviteeOwnerKey, req.InviteeOwnerKey)
+	if err != nil {
+		return nil, err
+	}
+	if effectiveInviterKey != "" && effectiveInviteeKey != "" && effectiveInviterKey == effectiveInviteeKey {
+		return nil, errors.New("inviter and invitee owner_key must be distinct")
+	}
+	if effectiveInviteeKey != "" && effectiveInviteeKey != claim.InviteeOwnerKey {
+		dup, derr := hasAnotherClaimWithInviteeOwnerKey(invitee.Owner, effectiveInviteeKey, claimName)
+		if derr != nil {
+			return nil, derr
+		}
+		if dup {
+			return nil, errors.New("invitee owner_key has already claimed a referral reward")
+		}
+	}
+	hasRequiredOwnerKeys = (!wantsMinutes) ||
+		((claim.InviterBonusMinutes <= 0 || IsValidLicenseOwnerKey(effectiveInviterKey)) &&
+			(claim.InviteeBonusMinutes <= 0 || IsValidLicenseOwnerKey(effectiveInviteeKey)))
+
 	// Step (1): Activate trial Subscriptions + syncUserMembershipRoles (only if not yet granted).
 	if !claim.TrialGranted {
 		planName := resolveTrialPlanName(invitee.Owner, policy)
@@ -694,27 +826,48 @@ func ClaimReferralReward(invitee *User, req *ClaimReferralRewardRequest, lang st
 			Update(claim)
 	}
 
-	// Step (2): Optionally POST idempotent minutes grant webhook to feiyu-console.
+	// Step (2): Optionally POST idempotent minutes grant webhook to feiyu-console
+	// ONLY when all required owner_keys are valid `u:`/`lic:` keys.
 	shouldSendWebhook := false
 	if wantsMinutes {
-		if insertedByMe && claim.MinutesStatus == ReferralMinutesStateSending {
+		if !hasRequiredOwnerKeys {
+			// Keep pending/partial so a subsequent claim after device/license binding can complete minutes grant.
+			if claim.MinutesStatus != ReferralMinutesStateGranted && claim.MinutesStatus != ReferralMinutesStateSending {
+				claim.MinutesStatus = ReferralMinutesStatePending
+				claim.MinutesError = "waiting for valid license owner_key"
+				if claim.InviterOwnerKey == "" && effectiveInviterKey != "" {
+					claim.InviterOwnerKey = effectiveInviterKey
+				}
+				if claim.InviteeOwnerKey == "" && effectiveInviteeKey != "" {
+					claim.InviteeOwnerKey = effectiveInviteeKey
+				}
+			}
+		} else if insertedByMe && claim.MinutesStatus == ReferralMinutesStateSending {
 			shouldSendWebhook = true
 		} else if !insertedByMe && (claim.MinutesStatus == ReferralMinutesStateFailed || claim.MinutesStatus == ReferralMinutesStatePending) {
+			nextInviterKey := claim.InviterOwnerKey
+			if nextInviterKey == "" {
+				nextInviterKey = effectiveInviterKey
+			}
+			nextInviteeKey := claim.InviteeOwnerKey
+			if nextInviteeKey == "" {
+				nextInviteeKey = effectiveInviteeKey
+			}
 			// Atomically claim retry slot so concurrent retries never double-POST.
 			affected, uerr := ormer.Engine.ID(core.PK{claim.Owner, claim.Name}).
 				Cols("minutes_status", "inviter_owner_key", "invitee_owner_key", "product_code", "updated_time").
 				Where("minutes_status IN (?, ?)", ReferralMinutesStateFailed, ReferralMinutesStatePending).
 				Update(&ReferralRewardClaim{
 					MinutesStatus:   ReferralMinutesStateSending,
-					InviterOwnerKey: inviterOwnerKey,
-					InviteeOwnerKey: inviteeOwnerKey,
+					InviterOwnerKey: nextInviterKey,
+					InviteeOwnerKey: nextInviteeKey,
 					ProductCode:     productCode,
 					UpdatedTime:     util.GetCurrentTime(),
 				})
 			if uerr == nil && affected > 0 {
 				claim.MinutesStatus = ReferralMinutesStateSending
-				claim.InviterOwnerKey = inviterOwnerKey
-				claim.InviteeOwnerKey = inviteeOwnerKey
+				claim.InviterOwnerKey = nextInviterKey
+				claim.InviteeOwnerKey = nextInviteeKey
 				claim.ProductCode = productCode
 				shouldSendWebhook = true
 			}
@@ -779,4 +932,19 @@ func TriggerSignupReferralReward(user *User, productCode string, lang string) {
 	if _, err := ClaimReferralReward(user, &ClaimReferralRewardRequest{ProductCode: productCode}, lang); err != nil {
 		logs.Warning(fmt.Sprintf("TriggerSignupReferralReward(%s) failed: %v", user.GetId(), err))
 	}
+}
+
+// TriggerSignupReferralRewardAsync dispatches TriggerSignupReferralReward in a background goroutine
+// using an immutable copy of user identity fields so Signup/Login never stall on outbound HTTP.
+func TriggerSignupReferralRewardAsync(user *User, productCode string, lang string) {
+	if user == nil || user.Invitation == "" {
+		return
+	}
+	userSnapshot := User{
+		Owner:             user.Owner,
+		Name:              user.Name,
+		Invitation:        user.Invitation,
+		SignupApplication: user.SignupApplication,
+	}
+	go TriggerSignupReferralReward(&userSnapshot, productCode, lang)
 }
