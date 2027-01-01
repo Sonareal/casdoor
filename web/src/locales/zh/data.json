@@ -1809,7 +1809,19 @@
     "Paid invites": "已付费邀请数",
     "Override rate": "单独费率覆盖值",
     "-1 = unset, 0 = explicit 0%": "-1 = 未设, 0 = 显式 0%",
-    "Please enter a user id (org/name)": "请输入用户 id（组织/用户名）"
+    "Please enter a user id (org/name)": "请输入用户 id（组织/用户名）",
+    "Reward mode": "奖励模式",
+    "cash_commission": "仅现金返佣",
+    "pro_trial_and_minutes": "Pro 试用 + 转写分钟",
+    "both": "现金返佣 + Pro 试用与转写分钟",
+    "Trial plan": "试用订阅档位",
+    "Optional Plan name (auto-detects Pro plan if empty)": "可选 Plan 名称（留空自动匹配 Pro 档位）",
+    "Inviter trial days": "邀请人试用天数",
+    "Invitee trial days": "受邀人试用天数",
+    "Inviter bonus minutes": "邀请人赠送分钟",
+    "Invitee bonus minutes": "受邀人赠送分钟",
+    "Console grant webhook URL": "分钟发放 Webhook 地址",
+    "Console grant secret": "分钟发放密钥 (X-Referral-Secret)"
   },
   "gift": {
     "Gift cards": "礼品卡",
